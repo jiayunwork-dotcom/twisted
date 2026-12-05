@@ -744,6 +744,7 @@ module = [
     'twisted.web.test.requesthelper',
     'twisted.web.test.test_agent',
     'twisted.web.test.test_cgi',
+    'twisted.web.test.test_deliverygrants',
     'twisted.web.test.test_distrib',
     'twisted.web.test.test_domhelpers',
     'twisted.web.test.test_http',

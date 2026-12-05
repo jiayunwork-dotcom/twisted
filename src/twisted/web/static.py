@@ -5,16 +5,22 @@
 """
 Static resources for L{twisted.web}.
 """
+
 from __future__ import annotations
 
 import errno
+import hashlib
 import itertools
 import mimetypes
 import os
+import re
+import sqlite3
+import stat
+import threading
 import time
 import warnings
 from html import escape
-from typing import Any, Callable, Dict, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote
 
 from zope.interface import implementer
@@ -166,6 +172,281 @@ def getTypeAndEncoding(filename, types, encodings, defaultType):
     return type, enc
 
 
+class DeliveryGrantError(Exception):
+    """
+    Base class for errors raised while accessing a L{DeliveryGrants}
+    database.
+
+    L{File} turns these into C{503 Service Unavailable} responses so that
+    database problems never result in file data being delivered without a
+    valid grant.
+    """
+
+
+class DeliveryGrants:
+    """
+    A persistent, one-time download-grant registry backed by a local SQLite
+    database.
+
+    Each grant is identified by a 32 character lowercase hexadecimal
+    C{token} and records the 64 character lowercase hexadecimal SHA-256
+    C{digest} of the file that the token authorizes delivery of.  A grant
+    moves through the states C{ready}, C{spent} and C{revoked}: it starts
+    C{ready}, is atomically marked C{spent} exactly once when a response
+    body is delivered, and may be C{revoked} until it has been spent.
+
+    The database lives on the local filesystem and may be opened by more
+    than one process at the same time: state changes are single, atomic SQL
+    statements, so a token can only be spent by one request even when many
+    processes serve the same database.  Reopening a database with a new
+    L{DeliveryGrants} instance makes all previously issued grants visible
+    again.
+
+    Typical use, where a separate publishing step records the grant and the
+    web layer enforces it::
+
+        import hashlib
+        from twisted.web import static
+
+        def publish(filePath, token):
+            digest = hashlib.sha256(
+                open(filePath, "rb").read()
+            ).hexdigest()
+            store.issue(token, digest)
+
+        store = static.DeliveryGrants("/var/lib/downloads/grants.sqlite")
+        root = static.File("/var/lib/downloads", grants=store)
+
+    A client then presents its token in a single request header::
+
+        GET /report.pdf HTTP/1.1
+        X-Download-Grant: 0123456789abcdef0123456789abcdef
+
+    @see: L{File}, which accepts an instance of this class with its
+        C{grants} parameter.
+    """
+
+    READY = "ready"
+    SPENT = "spent"
+    REVOKED = "revoked"
+
+    _STATES = frozenset((READY, SPENT, REVOKED))
+
+    _tokenPattern = re.compile(r"[0-9a-f]{32}\Z")
+    _digestPattern = re.compile(r"[0-9a-f]{64}\Z")
+
+    def __init__(self, db_path: str):
+        """
+        Open (creating if necessary) the grant database at C{db_path}.
+
+        @param db_path: Filesystem path of the SQLite database file.
+        @type db_path: L{str}
+
+        @raise DeliveryGrantError: If the database cannot be opened or
+            initialized.
+        """
+        self._lock = threading.Lock()
+        connection = None
+        try:
+            connection = sqlite3.connect(
+                db_path,
+                check_same_thread=False,
+                timeout=30.0,
+            )
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA busy_timeout=30000")
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS delivery_grant (
+                    token TEXT PRIMARY KEY,
+                    digest TEXT NOT NULL,
+                    status TEXT NOT NULL
+                )
+                """)
+            connection.commit()
+        except sqlite3.Error as e:
+            if connection is not None:
+                connection.close()
+            raise DeliveryGrantError(str(e)) from e
+        self._connection: sqlite3.Connection = connection
+
+    def _validToken(self, token):
+        return (
+            isinstance(token, str) and self._tokenPattern.fullmatch(token) is not None
+        )
+
+    def _validDigest(self, digest):
+        return (
+            isinstance(digest, str)
+            and self._digestPattern.fullmatch(digest) is not None
+        )
+
+    def issue(self, token: str, digest: str) -> None:
+        """
+        Register a new, unused grant.
+
+        @param token: A 32 character lowercase hexadecimal grant token.
+        @type token: L{str}
+
+        @param digest: The 64 character lowercase hexadecimal SHA-256
+            digest of the whole file the token authorizes.
+        @type digest: L{str}
+
+        @raise ValueError: If either argument is malformed or C{token} has
+            already been registered.
+        @raise DeliveryGrantError: If the database cannot be written to.
+        """
+        if not self._validToken(token) or not self._validDigest(digest):
+            raise ValueError(
+                "token must be 32 lowercase hex characters and digest must "
+                "be 64 lowercase hex characters"
+            )
+        with self._lock:
+            try:
+                self._connection.execute(
+                    "INSERT INTO delivery_grant (token, digest, status) "
+                    "VALUES (?, ?, ?)",
+                    (token, digest, self.READY),
+                )
+                self._connection.commit()
+            except sqlite3.IntegrityError as e:
+                raise ValueError(f"token already registered: {token}") from e
+            except sqlite3.Error as e:
+                raise DeliveryGrantError(str(e)) from e
+
+    def _lookup(self, token: str) -> Optional[Tuple[str, str]]:
+        if not self._validToken(token):
+            return None
+        with self._lock:
+            try:
+                row = self._connection.execute(
+                    "SELECT digest, status FROM delivery_grant WHERE token = ?",
+                    (token,),
+                ).fetchone()
+            except sqlite3.Error as e:
+                raise DeliveryGrantError(str(e)) from e
+        if row is None or row[1] not in self._STATES:
+            return None
+        return str(row[0]), str(row[1])
+
+    def status(self, token: str) -> Optional[str]:
+        """
+        Return the state of a grant.
+
+        @return: L{READY}, L{SPENT}, L{REVOKED}, or L{None} if no grant with
+            this token exists (including when C{token} is syntactically
+            invalid).
+        @rtype: L{str} or L{None}
+
+        @raise DeliveryGrantError: If the database cannot be read.
+        """
+        row = self._lookup(token)
+        if row is None:
+            return None
+        return row[1]
+
+    def digest(self, token: str) -> Optional[str]:
+        """
+        Return the registered file digest for a token.
+
+        @return: The digest, or L{None} if no grant with this token exists.
+        @rtype: L{str} or L{None}
+
+        @raise DeliveryGrantError: If the database cannot be read.
+        """
+        row = self._lookup(token)
+        if row is None:
+            return None
+        return row[0]
+
+    def consume(self, token: str) -> bool:
+        """
+        Atomically mark a C{ready} grant as C{spent}.
+
+        The update is a single conditional SQL statement, so at most one
+        caller (across every process sharing the database) can win the race
+        for a given token.
+
+        @return: L{True} if this call spent the grant, L{False} if it did
+            not exist or was no longer C{ready}.
+        @rtype: L{bool}
+
+        @raise DeliveryGrantError: If the database cannot be written to.
+        """
+        if not self._validToken(token):
+            return False
+        with self._lock:
+            try:
+                cursor = self._connection.execute(
+                    "UPDATE delivery_grant SET status = ? "
+                    "WHERE token = ? AND status = ?",
+                    (self.SPENT, token, self.READY),
+                )
+                self._connection.commit()
+                return cursor.rowcount == 1
+            except sqlite3.Error as e:
+                raise DeliveryGrantError(str(e)) from e
+
+    def revoke(self, token: str) -> bool:
+        """
+        Revoke a grant that has not been spent yet.
+
+        @return: L{True} if the grant was C{ready} and is now revoked,
+            L{False} otherwise (already spent, already revoked, unknown or
+            syntactically invalid).
+        @rtype: L{bool}
+
+        @raise DeliveryGrantError: If the database cannot be written to.
+        """
+        if not self._validToken(token):
+            return False
+        with self._lock:
+            try:
+                cursor = self._connection.execute(
+                    "UPDATE delivery_grant SET status = ? "
+                    "WHERE token = ? AND status = ?",
+                    (self.REVOKED, token, self.READY),
+                )
+                self._connection.commit()
+                return cursor.rowcount == 1
+            except sqlite3.Error as e:
+                raise DeliveryGrantError(str(e)) from e
+
+    def close(self) -> None:
+        """
+        Close the underlying database connection.
+        """
+        with self._lock:
+            self._connection.close()
+
+
+def _hashFile(fileObject, bufferSize=abstract.FileDescriptor.bufferSize):
+    """
+    Compute the hexadecimal SHA-256 digest of an open file.
+
+    The file is hashed from its current position and then rewound to that
+    position so the caller can stream its contents afterwards.
+
+    @param fileObject: A binary file positioned at the start of the data
+        to hash.
+    @param bufferSize: Maximum number of bytes read per iteration.
+    @return: The 64 character lowercase hexadecimal digest.
+    @rtype: L{str}
+
+    @raise OSError: If the file cannot be read or rewound.
+    """
+    start = fileObject.tell()
+    try:
+        digest = hashlib.sha256()
+        while True:
+            chunk = fileObject.read(bufferSize)
+            if not chunk:
+                break
+            digest.update(chunk)
+        return digest.hexdigest()
+    finally:
+        fileObject.seek(start)
+
+
 class File(resource.Resource, filepath.FilePath[str]):
     """
     File is a resource that represents a plain non-interpreted file
@@ -213,6 +494,7 @@ class File(resource.Resource, filepath.FilePath[str]):
         ignoredExts: Sequence[str] = (),
         registry: Registry | None = None,
         allowExt: Literal[0] = 0,
+        grants: DeliveryGrants | None = None,
     ) -> None:
         """
         Create a file with the given path.
@@ -240,6 +522,15 @@ class File(resource.Resource, filepath.FilePath[str]):
 
         @param allowExt: Ignored parameter, only present for backwards
             compatibility.  Do not pass a value for this parameter.
+
+        @param grants: An optional L{DeliveryGrants} registry.  When given,
+            GET and HEAD requests for regular files served by this resource
+            (and similar files it creates while traversing directories)
+            must carry a valid, unused C{X-Download-Grant} header whose
+            token is registered in this store with the SHA-256 digest of
+            the file being served.  When L{None}, the resource behaves
+            exactly as it does without grant protection.
+        @type grants: L{DeliveryGrants} or L{None}
         """
         resource.Resource.__init__(self)
         filepath.FilePath.__init__(self, path)
@@ -253,6 +544,7 @@ class File(resource.Resource, filepath.FilePath[str]):
         else:
             self.ignoredExts = list(ignoredExts)
         self.registry = registry or Registry()
+        self.grants = grants
 
     def ignoreExt(self, ext):
         """Ignore the given extension.
@@ -618,6 +910,13 @@ class File(resource.Resource, filepath.FilePath[str]):
         Begin sending the contents of this L{File} (or a subset of the
         contents, based on the 'range' header) to the given request.
         """
+        if self.grants is not None:
+            # Directory listings keep their legacy behavior; regular files
+            # are handled by the grant-guarded path below.
+            self.restat(False)
+            if not self.isdir():
+                return self._renderGranted(request)
+
         self.restat(False)
 
         if self.type is None:
@@ -667,6 +966,233 @@ class File(resource.Resource, filepath.FilePath[str]):
 
     render_HEAD = render_GET
 
+    _grantHeader = b"x-download-grant"
+
+    def _simpleError(self, request, code):
+        """
+        Render a short, generic error response that contains no information
+        about the file backing this resource.
+
+        @return: The fixed response body, which the request machinery writes
+            and finishes synchronously.
+        @rtype: L{bytes}
+        """
+        body = networkString("%d\r\n" % (code,))
+        request.setResponseCode(code)
+        request.setHeader(b"content-type", b"text/plain; charset=utf-8")
+        request.setHeader(b"content-length", b"%d" % (len(body),))
+        return body
+
+    def _grantToken(self, request):
+        """
+        Extract and validate the single C{X-Download-Grant} header value.
+
+        @return: The token, or L{None} if the header is missing, repeated
+            or syntactically invalid.
+        @rtype: L{str} or L{None}
+        """
+        values = request.requestHeaders.getRawHeaders(self._grantHeader)
+        if not values or len(values) != 1:
+            return None
+        value = values[0]
+        if not isinstance(value, bytes):
+            return None
+        try:
+            token = value.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        if self.grants._validToken(token):
+            return token
+        return None
+
+    def _rangeFromDescriptor(self, startAndEnd, fileSize, request):
+        """
+        Translate a single parsed range into an offset and size using the
+        size of the already-opened file descriptor, and set the 206/416
+        response code and Content-Range header.
+
+        Unlike L{_doSingleRangeRequest}, this never stats the path again,
+        so every number in the response is derived from the same file whose
+        digest matched the grant.
+
+        @return: C{(offset, size)}, or C{(0, 0)} for an unsatisfiable range.
+        @rtype: L{tuple} of L{int}
+        """
+        start, end = startAndEnd
+        if start is None:
+            start = fileSize - end
+            end = fileSize
+        elif end is None:
+            end = fileSize
+        elif end < fileSize:
+            end += 1
+        elif end > fileSize:
+            end = fileSize
+        if start >= fileSize:
+            request.setResponseCode(http.REQUESTED_RANGE_NOT_SATISFIABLE)
+            request.setHeader(
+                b"content-range",
+                networkString("bytes */%d" % (fileSize,)),
+            )
+            return 0, 0
+        size = end - start
+        request.setResponseCode(http.PARTIAL_CONTENT)
+        request.setHeader(
+            b"content-range",
+            networkString("bytes %d-%d/%d" % (start, start + size - 1, fileSize)),
+        )
+        return start, size
+
+    def _renderGranted(self, request):
+        """
+        Render a GET or HEAD request guarded by an L{DeliveryGrants}
+        registry.
+
+        No file-derived response header or body byte is sent until the
+        grant has been validated and the digest of the opened file matches
+        the digest the grant was issued for.  Grants are only consumed by
+        GET requests, immediately before the first non-empty body write.
+        """
+        grants = self.grants
+        token = self._grantToken(request)
+        if token is None:
+            return self._simpleError(request, http.FORBIDDEN)
+
+        try:
+            row = grants._lookup(token)
+        except DeliveryGrantError:
+            return self._simpleError(request, http.SERVICE_UNAVAILABLE)
+        if row is None or row[1] != DeliveryGrants.READY:
+            # Missing, unknown, already spent or revoked: the responses are
+            # deliberately identical so the store cannot be probed.
+            return self._simpleError(request, http.FORBIDDEN)
+        expectedDigest = row[0]
+
+        # render_GET has already called restat() before dispatching here.
+        if self.type is None:
+            self.type, self.encoding = getTypeAndEncoding(
+                self.basename(),
+                self.contentTypes,
+                self.contentEncodings,
+                self.defaultType,
+            )
+        if not self.exists() or self.isdir():
+            return self._simpleError(request, http.FORBIDDEN)
+
+        try:
+            fileForReading = self.openForReading()
+        except OSError:
+            # Do not distinguish "missing" from "forbidden": revealing the
+            # file's status would leak information past the grant check.
+            return self._simpleError(request, http.FORBIDDEN)
+
+        # Until the producer takes ownership, every exit path must close
+        # this descriptor itself.
+        handedOff = False
+        try:
+            try:
+                statResult = os.fstat(fileForReading.fileno())
+            except OSError:
+                return self._simpleError(request, http.FORBIDDEN)
+            if not stat.S_ISREG(statResult.st_mode):
+                return self._simpleError(request, http.FORBIDDEN)
+
+            # Everything from this point on (digest, length, conditional
+            # checks and the body) comes from this single open file
+            # descriptor, so replacing the path on disk cannot swap the
+            # file underneath us.
+            try:
+                actualDigest = _hashFile(fileForReading)
+            except OSError:
+                return self._simpleError(request, http.FORBIDDEN)
+            if actualDigest != expectedDigest:
+                # The file no longer matches the grant.  This must not
+                # consume the grant and must not reveal file metadata.
+                return self._simpleError(request, http.CONFLICT)
+
+            request.setHeader(b"accept-ranges", b"bytes")
+            if request.setLastModified(statResult.st_mtime) is http.CACHED:
+                # A 304 carries no body; the grant stays ready.
+                return b""
+
+            if request.method == b"HEAD":
+                # HEAD never consumes a grant.  These headers describe
+                # exactly the digest-matching file and nothing else.
+                self._setContentHeaders(request, size=statResult.st_size)
+                return b""
+
+            rangeHeader = request.getHeader(b"range")
+            parsedRanges = None
+            if rangeHeader is not None:
+                try:
+                    parsedRanges = self._parseRangeHeader(rangeHeader)
+                except ValueError:
+                    # Malformed Range headers are ignored, as in the
+                    # unprotected code path.
+                    rangeHeader = None
+                if rangeHeader is not None and len(parsedRanges) > 1:
+                    # Multiple ranges are not supported for granted
+                    # deliveries.
+                    request.setResponseCode(http.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    request.setHeader(
+                        b"content-range",
+                        networkString("bytes */%d" % (statResult.st_size,)),
+                    )
+                    request.setHeader(b"content-length", b"0")
+                    return b""
+
+            # A GET that reaches this point is about to start a producer.
+            # A disconnected client cannot receive a body, so do not
+            # spend the grant.
+            if getattr(request, "_disconnected", False) or getattr(
+                request, "disconnected", False
+            ):
+                return b""
+
+            if rangeHeader is None:
+                producer = NoRangeStaticProducer(request, fileForReading)
+                request.setResponseCode(http.OK)
+                responseSize = statResult.st_size
+            else:
+                offset, responseSize = self._rangeFromDescriptor(
+                    parsedRanges[0], statResult.st_size, request
+                )
+                if offset == responseSize == 0:
+                    # Unsatisfiable range: 416, no body, no consumption.
+                    self._setContentHeaders(request, size=0)
+                    return b""
+                producer = SingleRangeStaticProducer(
+                    request, fileForReading, offset, responseSize
+                )
+            self._setContentHeaders(request, size=responseSize)
+
+            if responseSize == 0:
+                # A GET with no non-empty body never consumes a grant.
+                return b""
+
+            # Persist consumption before any non-empty body byte is
+            # written.  From here on the grant is spent for good, even if
+            # the first write fails, the client disconnects or the process
+            # exits.
+            try:
+                won = grants.consume(token)
+            except DeliveryGrantError:
+                return self._simpleError(request, http.SERVICE_UNAVAILABLE)
+            if not won:
+                # Another request (possibly in another process) spent or
+                # revoked the grant while we were preparing the response.
+                return self._simpleError(request, http.FORBIDDEN)
+            handedOff = True
+        except BaseException:
+            fileForReading.close()
+            raise
+        finally:
+            if not handedOff:
+                fileForReading.close()
+
+        producer.start()
+        return server.NOT_DONE_YET
+
     def redirect(self, request):
         return redirectTo(_addSlash(request), request)
 
@@ -688,7 +1214,13 @@ class File(resource.Resource, filepath.FilePath[str]):
         )
 
     def createSimilarFile(self, path):
-        f = self.__class__(path, self.defaultType, self.ignoredExts, self.registry)
+        f = self.__class__(
+            path,
+            self.defaultType,
+            self.ignoredExts,
+            self.registry,
+            grants=self.grants,
+        )
         # refactoring by steps, here - constructor should almost certainly take these
         f.processors = self.processors
         f.indexNames = self.indexNames[:]
