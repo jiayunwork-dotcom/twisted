@@ -3218,10 +3218,19 @@ class DNSDatagramProtocol(DNSMixin, protocol.DatagramProtocol):
     def stopProtocol(self):
         """
         Stop protocol: reset state variables.
+
+        The controller is notified via its C{connectionLost} hook when it
+        provides one, allowing a server factory to release recursion
+        waiter slots held by requests received on this UDP listener.
+        Controllers which do not provide C{connectionLost} (such as the
+        client-side L{twisted.names.client.Resolver}) are unaffected.
         """
         self.liveMessages = {}
         self.resends = {}
         self.transport = None
+        connectionLost = getattr(self.controller, "connectionLost", None)
+        if callable(connectionLost):
+            connectionLost(self)
 
     def startProtocol(self):
         """

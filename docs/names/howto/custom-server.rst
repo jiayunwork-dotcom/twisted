@@ -33,6 +33,76 @@ For example:
     $ dig -p 10053 @127.0.0.1 example.com SOA +short
     sns.dns.icann.org. noc.dns.icann.org. 2013102791 7200 3600 1209600 3600
 
+Limiting and sharing recursive lookups
+--------------------------------------
+When the upstream resolvers are slow, a forwarding server may keep answering
+questions it is authoritative for or has cached, while limiting how many
+recursive lookups and how many waiting requests it still tracks.
+
+Pass the keyword-only ``recursion_limits=(lookups, waiters)`` argument to
+:py:class:`DNSServerFactory <twisted.names.server.DNSServerFactory>`:
+
+.. code-block:: python
+
+    from twisted.internet import reactor
+    from twisted.names import cache, client, dns, server
+
+    caching = cache.CacheResolver()
+    upstream = client.Resolver(resolv="/etc/resolv.conf")
+
+    factory = server.DNSServerFactory(
+        caches=[caching],
+        clients=[upstream],
+        recursion_limits=(16, 32),
+    )
+
+    udp_protocol = dns.DNSDatagramProtocol(controller=factory)
+    reactor.listenUDP(10053, udp_protocol)
+    reactor.listenTCP(10053, factory)
+
+    reactor.run()
+
+The two values are positive integers:
+
+* ``lookups`` is the maximum number of distinct recursive lookups that the
+  factory may have in progress at the same time.  One lookup covers the
+  entire ``clients`` chain, including its fallback behaviour.
+* ``waiters`` is the maximum number of requests that may share a single
+  unfinished lookup.  The request which starts the lookup counts as the
+  first waiter.
+
+A question is shared with an existing lookup when its DNS name is equal
+after ignoring the case of ASCII letters and its record type and class are
+the same.  Identical questions arriving over UDP and TCP share the same
+lookup.  Every still-waiting request is answered with its own original
+message id and question section, using the normal success and error response
+rules.
+
+Queries still traverse the authoritative resolvers, then the caches, then
+the recursive clients in that order, and fallback between stages follows
+the usual rules.  Answers from an authoritative resolver or a cache are
+sent immediately and are not subject to the limits.  If no lookup slot or
+no waiter slot is available, the new request is answered at once with
+``dns.EREFUSED`` and empty answer, authority and additional sections, and
+no recursive lookup is started for it.
+
+Waiter slots are released immediately when a TCP connection is lost or when
+``DNSDatagramProtocol.stopProtocol`` is called on a UDP listener; requests
+which left a lookup this way never receive a reply, even if the same UDP
+protocol object is used to listen again.  A recursive lookup occupies a
+lookup slot only until it succeeds or fails; before it finishes, a later
+identical question can still join it whenever a waiter slot is free.
+
+When a shared recursive lookup succeeds and its three record sections
+contain any records, the result is written to the factory cache exactly
+once, even if no request remains waiting.  Recursive failures, direct
+authoritative answers and cache hits are not written back to the cache.
+
+Omitting ``recursion_limits`` or passing ``None`` preserves the previous
+unbounded behaviour.  When enabled, the value must be a tuple of exactly two
+positive integers; a list, a wrong-length tuple, zero or negative values,
+non-integers and booleans are all invalid and raise :class:`ValueError`.
+
 A server which computes responses dynamically
 ---------------------------------------------
 Now suppose we want to create a bespoke DNS server which responds to certain hostname queries
